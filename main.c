@@ -7,6 +7,8 @@
 #include <signal.h>
 #include <poll.h>
 #include <time.h>
+#include <errno.h>
+#include <limits.h>
 
 typedef struct {
     pid_t client_pid;
@@ -29,17 +31,16 @@ void send_message(pid_t client_pid, const char *text)
     close(channel);
 }
 
-enum { MAX_GAMES = 10, MAX_PLAYERS = 8 };
-
 typedef struct {
     char name[32];
     int limit;
     int count;
-    pid_t players[MAX_PLAYERS];
+    pid_t *players;
     char secret[5];
 } Game;
 
-Game games[MAX_GAMES];
+Game *games = NULL;
+size_t room_count = 0;
 
 void print_help(void)
 {
@@ -85,7 +86,7 @@ void handle_request(Request request)
 
     Game *current = NULL;
     int position = -1;
-    for (int room = 0; room < MAX_GAMES; room++) {
+    for (size_t room = 0; room < room_count; room++) {
         for (int index = 0; index < games[room].count; index++) {
             if (games[room].players[index] == player) {
                 current = &games[room];
@@ -100,7 +101,12 @@ void handle_request(Request request)
                 current->players[index] = current->players[index + 1];
             }
             current->count--;
-            notify_players(current, "Игрок вышел. Ждём замену. Число осталось прежним.\n");
+            if (current->count == 0) {
+                free(current->players);
+                current->players = NULL;
+            } else {
+                notify_players(current, "Игрок вышел. Ждём замену. Число осталось прежним.\n");
+            }
         }
         if (strcmp(command, "leave") == 0) {
             send_message(player, "Вы вне игры. Доступны create, join и find.\n");
@@ -149,6 +155,8 @@ void handle_request(Request request)
         if (bulls == 4) {
             snprintf(message, sizeof(message),"Игрок %d победил! Число: %s. Игра завершена.\n", player, argument);
             notify_players(current, message);
+            free(current->players);
+            current->players = NULL;
             current->count = 0;
         } else {
             snprintf(message, sizeof(message), "Быков: %d, коров: %d.\n", bulls, cows);
@@ -164,12 +172,15 @@ void handle_request(Request request)
 
     Game *selected = NULL;
     if (strcmp(command, "create") == 0) {
-        if (fields != 3 || strlen(extra) != 1 || extra[0] < '2' || extra[0] > '8') {
-            send_message(player, "Формат: create имя количество (от 2 до 8).\n");
+        errno = 0;
+        char *end;
+        long limit = strtol(extra, &end, 10);
+        if (fields != 3 || errno == ERANGE || *end != '\0' || limit < 2 || limit > INT_MAX) {
+            send_message(player, "Формат: create имя количество (минимум 2 игрока).\n");
             return;
         }
 
-        for (int room = 0; room < MAX_GAMES; room++) {
+        for (size_t room = 0; room < room_count; room++) {
             if (games[room].count == 0) {
                 if (selected == NULL) {
                     selected = &games[room];
@@ -179,15 +190,24 @@ void handle_request(Request request)
                 return;
             }
         }
+        // Расширяем массив, только если нет пустой комнаты.
         if (selected == NULL) {
-            send_message(player, "Все комнаты заняты.\n");
-            return;
+            Game *new_games = realloc(games, (room_count + 1) * sizeof(Game));
+            if (new_games == NULL) {
+                send_message(player, "Не хватает памяти для комнаты.\n");
+                return;
+            }
+            games = new_games;
+            selected = &games[room_count];
+            selected->count = 0;
+            selected->players = NULL;
+            room_count++;
         }
         strcpy(selected->name, argument);
-        selected->limit = extra[0] - '0';
+        selected->limit = (int)limit;
         generate_number(selected->secret);
     } else if (strcmp(command, "join") == 0 && fields == 2) {
-        for (int room = 0; room < MAX_GAMES; room++) {
+        for (size_t room = 0; room < room_count; room++) {
             if (games[room].count > 0 && strcmp(games[room].name, argument) == 0) {
                 selected = &games[room];
                 break;
@@ -198,7 +218,7 @@ void handle_request(Request request)
             return;
         }
     } else if (strcmp(command, "find") == 0 && fields == 1) {
-        for (int room = 0; room < MAX_GAMES; room++) {
+        for (size_t room = 0; room < room_count; room++) {
             if (games[room].count > 0 && games[room].count < games[room].limit) {
                 selected = &games[room];
                 break;
@@ -213,11 +233,19 @@ void handle_request(Request request)
         return;
     }
 
+    // Добавляем место для одного PID при каждом входе.
+    pid_t *new_players = realloc(selected->players, (selected->count + 1) * sizeof(pid_t));
+    if (new_players == NULL) {
+        send_message(player, "Не хватает памяти для игрока.\n");
+        return;
+    }
+    selected->players = new_players;
     selected->players[selected->count] = player;
     selected->count++;
     snprintf(message, sizeof(message), "Игра %s. Игроков: %d из %d.\n",selected->name, selected->count, selected->limit);
     notify_players(selected, message);
-    if (selected->count == selected->limit) {notify_players(selected, "Игра началась. Введите guess и четыре разные цифры.\n");
+    if (selected->count == selected->limit) {
+        notify_players(selected, "Игра началась. Введите guess и четыре разные цифры.\n");
     }
 }
 
@@ -272,6 +300,10 @@ int run_server(void)
         }
     }
 
+    for (size_t room = 0; room < room_count; room++) {
+        free(games[room].players);
+    }
+    free(games);
     close(channel);
     unlink("server.fifo");
     return 0;
