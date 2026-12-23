@@ -6,7 +6,7 @@
 #include <sys/stat.h>
 #include <signal.h>
 #include <poll.h>
-#include <time.h>
+#include <sys/random.h>
 #include <errno.h>
 #include <limits.h>
 
@@ -53,17 +53,28 @@ void print_help(void)
     puts("Начать можно, когда соберутся все игроки. Ходить можно в любом порядке.");
 }
 
-void generate_number(char secret[5])
+int generate_number(char secret[5])
 {
+    int position = 0;
     secret[0] = '\0';
-    for (int position = 0; position < 4; position++) {
-        char digit = '0' + rand() % 10;
-        while ((position == 0 && digit == '0') || strchr(secret, digit) != NULL) {
-            digit = '0' + rand() % 10;
+    while (position < 4) {
+        unsigned char value;
+        if (getrandom(&value, sizeof(value), 0) != 1) {
+            perror("getrandom");
+            return -1;
+        }
+        if (value >= 250) {
+            continue;
+        }
+        char digit = '0' + value % 10;
+        if ((position == 0 && digit == '0') || strchr(secret, digit) != NULL) {
+            continue;
         }
         secret[position] = digit;
-        secret[position + 1] = '\0';
+        position++;
+        secret[position] = '\0';
     }
+    return 0;
 }
 
 void notify_players(Game *game, const char *text)
@@ -190,7 +201,6 @@ void handle_request(Request request)
                 return;
             }
         }
-        // Расширяем массив, только если нет пустой комнаты.
         if (selected == NULL) {
             Game *new_games = realloc(games, (room_count + 1) * sizeof(Game));
             if (new_games == NULL) {
@@ -203,9 +213,12 @@ void handle_request(Request request)
             selected->players = NULL;
             room_count++;
         }
-        strcpy(selected->name, argument);
+        snprintf(selected->name, sizeof(selected->name), "%s", argument);
         selected->limit = (int)limit;
-        generate_number(selected->secret);
+        if (generate_number(selected->secret) == -1) {
+            send_message(player, "Не удалось загадать число.\n");
+            return;
+        }
     } else if (strcmp(command, "join") == 0 && fields == 2) {
         for (size_t room = 0; room < room_count; room++) {
             if (games[room].count > 0 && strcmp(games[room].name, argument) == 0) {
@@ -233,7 +246,6 @@ void handle_request(Request request)
         return;
     }
 
-    // Добавляем место для одного PID при каждом входе.
     pid_t *new_players = realloc(selected->players, (selected->count + 1) * sizeof(pid_t));
     if (new_players == NULL) {
         send_message(player, "Не хватает памяти для игрока.\n");
@@ -251,8 +263,6 @@ void handle_request(Request request)
 
 int run_server(void)
 {
-    srand(time(NULL));
-
     if (mkfifo("server.fifo", 0600) == -1) {
         perror("mkfifo server");
         return 1;
@@ -363,7 +373,7 @@ int run_client(void)
 
         if (sources[0].revents & (POLLIN | POLLHUP)) {
             if (fgets(request.command, sizeof(request.command), stdin) == NULL) {
-                strcpy(request.command, "quit");
+                snprintf(request.command, sizeof(request.command), "quit");
             } else if (strchr(request.command, '\n') == NULL && !feof(stdin)) {
                 int symbol = getchar();
                 while (symbol != '\n' && symbol != EOF) {
